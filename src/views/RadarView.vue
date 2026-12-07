@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import cytoscape from 'cytoscape'
 
 // Importamos las tablas JSON
@@ -54,37 +54,65 @@ const uniqueClassifications = computed(() => {
   })
 })
 
-// Estados de Filtros y Clustering
+// Estados de Filtros
 const selectedClassification = ref('')
 const selectedPartnership = ref('')
 const selectedColabType = ref('')
+const selectedInstType = ref('')
 const onlyValidAgreement = ref(false)
-const clusterBy = ref('classification_name') // 'none' | 'classification_name' | 'partnership_name' | 'colab_type_name' | 'institution_type_name'
-const showEdgeLabels = ref(true)
 
 // Nodo seleccionado al hacer clic
 const selectedNode = ref(null)
 
-// Partners filtrados
+// Verifica si existe al menos un filtro activo
+const hasActiveFilters = computed(() => {
+  return Boolean(
+    selectedClassification.value ||
+    selectedPartnership.value ||
+    selectedColabType.value ||
+    selectedInstType.value ||
+    onlyValidAgreement.value
+  )
+})
+
+// Partners filtrados (solo retorna resultados si hay al menos un filtro seleccionado)
 const filteredPartners = computed(() => {
+  if (!hasActiveFilters.value) return []
+
   return enrichedPartners.value.filter(p => {
     const matchesClassification = !selectedClassification.value || p.classification_id === Number(selectedClassification.value)
     const matchesPartnership = !selectedPartnership.value || p.partnership_type === Number(selectedPartnership.value)
     const matchesColabType = !selectedColabType.value || p.colab_type_id === Number(selectedColabType.value)
+    const matchesInstType = !selectedInstType.value || p.institution_type_id === Number(selectedInstType.value)
     const matchesValid = !onlyValidAgreement.value || p.valid_agreement === true
-    return matchesClassification && matchesPartnership && matchesColabType && matchesValid
+
+    return (
+      matchesClassification &&
+      matchesPartnership &&
+      matchesColabType &&
+      matchesInstType &&
+      matchesValid
+    )
   })
 })
+
+const resetFilters = () => {
+  selectedClassification.value = ''
+  selectedPartnership.value = ''
+  selectedColabType.value = ''
+  selectedInstType.value = ''
+  onlyValidAgreement.value = false
+  selectedNode.value = null
+}
 
 // Referencia al contenedor HTML y a la instancia de Cytoscape
 const cyContainer = ref(null)
 let cy = null
 
-// Construcción de elementos (Nodos + Clusters + Aristas) para Cytoscape
+// Construcción de elementos (Solo Nodos y Aristas, sin encuadres/clusters)
 const buildGraphElements = () => {
   const elements = []
-  const visibleIds = new Set(['inst-0']) // Siempre mantenemos a FIU Frontera en el radar
-  const clusterGroups = new Set()
+  const visibleIds = new Set(['inst-0'])
 
   // 1. Nodo Central: Nuestra Institución
   elements.push({
@@ -97,35 +125,15 @@ const buildGraphElements = () => {
     }
   })
 
-  // 2. Nodos de Partners filtrados y generación de Clusters
+  // 2. Nodos de Partners filtrados
   filteredPartners.value.forEach(p => {
     visibleIds.add(p.id)
-    let parentId = undefined
-
-    if (clusterBy.value !== 'none') {
-      const groupName = p[clusterBy.value]
-      parentId = `cluster-${groupName}`
-
-      if (!clusterGroups.has(parentId)) {
-        clusterGroups.add(parentId)
-        elements.push({
-          data: {
-            id: parentId,
-            label: groupName.toUpperCase(),
-            isCluster: true
-          }
-        })
-      }
-    }
-
-    // Tamaño dinámico basado en el aporte financiero (mínimo 34px, máximo 60px)
     const dynamicSize = Math.min(60, Math.max(34, 34 + (p.colaboration_total / 2500000)))
 
     elements.push({
       data: {
         id: p.id,
         label: p.institution_name,
-        parent: parentId,
         color: p.color,
         size: dynamicSize,
         raw: p
@@ -133,8 +141,7 @@ const buildGraphElements = () => {
     })
   })
 
-  // 3. Aristas (Relaciones)
-  // Primero usamos las relaciones explícitas de relaciones.json si ambos nodos están visibles
+  // 3. Aristas (Relaciones limpias, sin texto)
   const connectedToCore = new Set()
 
   relationsRaw.forEach((rel, idx) => {
@@ -147,15 +154,13 @@ const buildGraphElements = () => {
           id: `edge-${idx}`,
           source: rel.source,
           target: rel.target,
-          label: rel.label,
           isDirectCore: rel.source === 'inst-0' || rel.target === 'inst-0'
         }
       })
     }
   })
 
-  // Si un partner filtrado (o recién creado) no tiene enlace explícito en relaciones.json,
-  // lo conectamos automáticamente a FIU Frontera usando su tipo de alianza
+  // Enlace automático a FIU Frontera si no existe en relaciones.json
   filteredPartners.value.forEach(p => {
     if (!connectedToCore.has(p.id)) {
       elements.push({
@@ -163,7 +168,6 @@ const buildGraphElements = () => {
           id: `auto-edge-${p.id}`,
           source: 'inst-0',
           target: p.id,
-          label: p.partnership_name,
           isDirectCore: true
         }
       })
@@ -173,40 +177,30 @@ const buildGraphElements = () => {
   return elements
 }
 
-// Renderizar o actualizar el grafo
-const renderGraph = () => {
-  if (!cyContainer.value) return
-
+// Renderizar o destruir el grafo según los filtros activos
+const renderGraph = async () => {
   if (cy) {
     cy.destroy()
+    cy = null
   }
+
+  // Si no hay filtros activos o no hay resultados, no renderizamos Cytoscape
+  if (!hasActiveFilters.value || filteredPartners.value.length === 0) {
+    selectedNode.value = null
+    return
+  }
+
+  // Esperamos a que Vue monte el div ref="cyContainer" en el DOM
+  await nextTick()
+  if (!cyContainer.value) return
 
   cy = cytoscape({
     container: cyContainer.value,
     elements: buildGraphElements(),
     style: [
-      // Estilo de los Clusters (Cajas agrupadoras)
-      {
-        selector: 'node[?isCluster]',
-        style: {
-          'background-color': '#f1f5f9',
-          'background-opacity': 0.75,
-          'border-color': '#cbd5e1',
-          'border-width': 1.5,
-          'border-style': 'dashed',
-          'label': 'data(label)',
-          'text-valign': 'top',
-          'text-halign': 'center',
-          'text-margin-y': -8,
-          'font-size': '10px',
-          'font-weight': 'bold',
-          'color': '#475569',
-          'padding': '22px'
-        }
-      },
       // Estilo de los Nodos Partners
       {
-        selector: 'node[!isCluster]',
+        selector: 'node',
         style: {
           'background-color': 'data(color)',
           'label': 'data(label)',
@@ -243,7 +237,7 @@ const renderGraph = () => {
           'border-color': '#f59e0b'
         }
       },
-      // Estilo de las Líneas / Relaciones
+      // Estilo de las Líneas / Relaciones (Limpias, sin texto)
       {
         selector: 'edge',
         style: {
@@ -251,14 +245,7 @@ const renderGraph = () => {
           'line-color': '#cbd5e1',
           'target-arrow-color': '#94a3b8',
           'target-arrow-shape': 'triangle',
-          'curve-style': 'bezier',
-          'label': showEdgeLabels.value ? 'data(label)' : '',
-          'font-size': '9px',
-          'color': '#64748b',
-          'text-rotation': 'autorotate',
-          'text-background-color': '#ffffff',
-          'text-background-opacity': 0.85,
-          'text-background-padding': '2px'
+          'curve-style': 'bezier'
         }
       },
       // Líneas conectadas directamente a FIU Frontera
@@ -274,16 +261,15 @@ const renderGraph = () => {
     layout: {
       name: 'cose',
       animate: true,
-      animationDuration: 500,
-      nodeRepulsion: 8500,
+      animationDuration: 450,
+      nodeRepulsion: 7500,
       idealEdgeLength: 110,
-      nestingFactor: 1.2,
-      padding: 35
+      padding: 40
     }
   })
 
   // Evento al hacer clic en un nodo
-  cy.on('tap', 'node[!isCluster]', (evt) => {
+  cy.on('tap', 'node', (evt) => {
     const nodeData = evt.target.data()
     if (nodeData.isCore) {
       selectedNode.value = {
@@ -315,7 +301,7 @@ const formatCurrency = (amount) => {
 
 const resetView = () => {
   if (cy) {
-    cy.fit(null, 35)
+    cy.fit(null, 40)
   }
 }
 
@@ -325,8 +311,7 @@ onMounted(() => {
   renderGraph()
 })
 
-// Re-renderizamos el grafo cada vez que cambian los filtros o el criterio de clustering
-watch([filteredPartners, clusterBy, showEdgeLabels], () => {
+watch(filteredPartners, () => {
   renderGraph()
 })
 
@@ -342,35 +327,36 @@ onBeforeUnmount(() => {
       <div>
         <h2 class="text-2xl font-bold text-slate-900">Partner Radar</h2>
         <p class="text-sm text-slate-500 mt-1">
-          Visualizando <span class="font-semibold text-slate-700">{{ filteredPartners.length }}</span> nodos conectados a FIU Frontera
+          <template v-if="hasActiveFilters">
+            Visualizando <span class="font-semibold text-slate-700">{{ filteredPartners.length }}</span> nodos conectados a FIU Frontera
+          </template>
+          <template v-else>
+            Selecciona al menos un filtro para generar la red de nodos
+          </template>
         </p>
       </div>
 
-      <button
-        @click="resetView"
-        class="self-start sm:self-auto px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
-      >
-        Centrar Grafo
-      </button>
+      <div class="flex items-center gap-2.5">
+        <button
+          v-if="hasActiveFilters"
+          @click="resetFilters"
+          class="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+        >
+          Limpiar filtros
+        </button>
+
+        <button
+          v-if="hasActiveFilters && filteredPartners.length > 0"
+          @click="resetView"
+          class="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+        >
+          Centrar Grafo
+        </button>
+      </div>
     </header>
 
-    <!-- Barra de Controles: Clustering + Filtros -->
-    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4 bg-white p-4 rounded-xl border border-slate-200">
-      <!-- Selector de Clustering (Destacado) -->
-      <div class="flex flex-col gap-1.5">
-        <label class="text-xs font-bold text-indigo-700 uppercase tracking-wider">Agrupar (Cluster) por</label>
-        <select
-          v-model="clusterBy"
-          class="w-full px-3 py-2 text-sm font-medium bg-indigo-50/70 text-indigo-950 border border-indigo-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-        >
-          <option value="classification_name">Clasificación</option>
-          <option value="partnership_name">Tipo de Alianza</option>
-          <option value="colab_type_name">Alcance (Nac/Int)</option>
-          <option value="institution_type_name">Tipo (Pública/Privada)</option>
-          <option value="none">Sin agrupar (Red libre)</option>
-        </select>
-      </div>
-
+    <!-- Barra de Filtros -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 bg-white p-4 rounded-xl border border-slate-200">
       <!-- Filtro Clasificación -->
       <div class="flex flex-col gap-1.5">
         <label class="text-xs font-semibold text-slate-600 uppercase tracking-wider">Clasificación</label>
@@ -378,7 +364,7 @@ onBeforeUnmount(() => {
           v-model="selectedClassification"
           class="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
         >
-          <option value="">Todas</option>
+          <option value="">Seleccionar...</option>
           <option v-for="c in uniqueClassifications" :key="c.classification_id" :value="c.classification_id">
             {{ c.name }}
           </option>
@@ -387,14 +373,28 @@ onBeforeUnmount(() => {
 
       <!-- Filtro Alianza -->
       <div class="flex flex-col gap-1.5">
-        <label class="text-xs font-semibold text-slate-600 uppercase tracking-wider">Alianza</label>
+        <label class="text-xs font-semibold text-slate-600 uppercase tracking-wider">Tipo de Alianza</label>
         <select
           v-model="selectedPartnership"
           class="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
         >
-          <option value="">Todas</option>
+          <option value="">Seleccionar...</option>
           <option v-for="p in partnershipTypesRaw" :key="p.partnership_id" :value="p.partnership_id">
             {{ p.name }}
+          </option>
+        </select>
+      </div>
+
+      <!-- Filtro Tipo Institución -->
+      <div class="flex flex-col gap-1.5">
+        <label class="text-xs font-semibold text-slate-600 uppercase tracking-wider">Tipo Institución</label>
+        <select
+          v-model="selectedInstType"
+          class="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg capitalize focus:outline-none focus:ring-2 focus:ring-indigo-500"
+        >
+          <option value="">Seleccionar...</option>
+          <option v-for="t in institutionTypesRaw" :key="t.institution_type_id" :value="t.institution_type_id">
+            {{ t.tipo }}
           </option>
         </select>
       </div>
@@ -406,36 +406,47 @@ onBeforeUnmount(() => {
           v-model="selectedColabType"
           class="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
         >
-          <option value="">Todos</option>
+          <option value="">Seleccionar...</option>
           <option v-for="ct in colabTypesRaw" :key="ct.colab_type_id" :value="ct.colab_type_id">
             {{ ct.name }}
           </option>
         </select>
       </div>
 
-      <!-- Checkboxes visuales -->
-      <div class="flex flex-col justify-center gap-2 pt-1">
-        <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+      <!-- Checkbox vigencia -->
+      <div class="flex items-end pb-2">
+        <label class="inline-flex items-center gap-2 text-sm font-medium text-slate-700 cursor-pointer select-none">
           <input type="checkbox" v-model="onlyValidAgreement" class="w-4 h-4 text-indigo-600 rounded" />
           Solo convenios vigentes
         </label>
-        <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
-          <input type="checkbox" v-model="showEdgeLabels" class="w-4 h-4 text-indigo-600 rounded" />
-          Mostrar etiquetas en líneas
-        </label>
-      </div>
-
-      <!-- Leyenda rápida -->
-      <div class="flex flex-col justify-center text-xs text-slate-500 border-l border-slate-200 pl-3">
-        <span>• Haz clic en un nodo para ver detalles.</span>
-        <span>• Arrastra nodos o haz zoom con la rueda.</span>
       </div>
     </section>
 
-    <!-- Contenedor Principal del Grafo + Panel Lateral de Detalles -->
-    <div class="relative w-full h-[620px] bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden flex">
-      <!-- Lienzo Cytoscape -->
-      <div ref="cyContainer" class="w-full h-full"></div>
+    <!-- Contenedor Principal del Grafo -->
+    <div class="relative w-full h-[620px] bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden flex items-center justify-center">
+      <!-- Estado 1: Sin filtros aplicados (No se renderiza el grafo) -->
+      <div v-if="!hasActiveFilters" class="text-center max-w-md px-6">
+        <div class="mx-auto w-12 h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mb-3">
+          <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3c2.755 0 5.455.232 8.083.678.533.09.917.556.917 1.096v1.044a2.25 2.25 0 0 1-.659 1.591l-5.432 5.432a2.25 2.25 0 0 0-.659 1.591v2.927a2.25 2.25 0 0 1-1.244 2.013L9.75 21v-6.568a2.25 2.25 0 0 0-.659-1.591L3.659 7.409A2.25 2.25 0 0 1 3 5.818V4.774c0-.54.384-1.006.917-1.096A48.32 48.32 0 0 1 12 3Z" />
+          </svg>
+        </div>
+        <h3 class="text-base font-semibold text-slate-900">Aplica un filtro para visualizar el radar</h3>
+        <p class="text-sm text-slate-500 mt-1">
+          Selecciona una clasificación, tipo de alianza, alcance o estado de convenio en la barra superior para desplegar las conexiones con FIU Frontera.
+        </p>
+      </div>
+
+      <!-- Estado 2: Filtros aplicados pero sin coincidencias -->
+      <div v-else-if="filteredPartners.length === 0" class="text-center max-w-md px-6">
+        <h3 class="text-base font-semibold text-slate-900">Sin resultados para esta combinación</h3>
+        <p class="text-sm text-slate-500 mt-1">
+          No hay instituciones que cumplan con los filtros seleccionados. Prueba limpiando o cambiando algún criterio.
+        </p>
+      </div>
+
+      <!-- Estado 3: Lienzo Cytoscape activo -->
+      <div v-else ref="cyContainer" class="w-full h-full"></div>
 
       <!-- Panel Flotante de Información del Nodo Seleccionado -->
       <aside
